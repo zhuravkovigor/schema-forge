@@ -32,16 +32,25 @@ import {
 
 import "./App.css";
 import type { SchemaTable } from "./domain/schema";
+import { generateDrizzleSchema } from "./exporters/drizzle";
 import { generatePostgresSql } from "./exporters/postgres";
+import { generatePrismaSchema } from "./exporters/prisma";
 import { useSchemaStore } from "./store/schema-store";
 
-type TableNodeData = { table: SchemaTable; selected: boolean };
+type ExportTarget = "postgres" | "prisma" | "drizzle";
+type TableNodeData = {
+  table: SchemaTable;
+  selected: boolean;
+  isConnecting: boolean;
+};
 
 function TableNode({ data }: NodeProps<Node<TableNodeData>>) {
-  const { table, selected } = data;
+  const { table, selected, isConnecting } = data;
 
   return (
-    <article className={`table-node${selected ? " table-node--selected" : ""}`}>
+    <article
+      className={`table-node${selected ? " table-node--selected" : ""}${isConnecting ? " table-node--connecting" : ""}`}
+    >
       <header className="table-node__header">
         <span className="table-node__mark" aria-hidden="true">
           <Database size={13} />
@@ -61,6 +70,7 @@ function TableNode({ data }: NodeProps<Node<TableNodeData>>) {
               className="column-handle column-handle--target"
               id={column.id}
               position={Position.Left}
+              title={`Connect to ${table.name}.${column.name}`}
               type="target"
             />
             <span className="column-row__key" aria-hidden="true">
@@ -75,6 +85,7 @@ function TableNode({ data }: NodeProps<Node<TableNodeData>>) {
               className="column-handle column-handle--source"
               id={column.id}
               position={Position.Right}
+              title={`Create relation from ${table.name}.${column.name}`}
               type="source"
             />
           </div>
@@ -173,21 +184,38 @@ function App() {
   );
   const [isCodeOpen, setIsCodeOpen] = useState(false);
   const [copied, setCopied] = useState(false);
+  const [exportTarget, setExportTarget] = useState<ExportTarget>("postgres");
+  const [isConnecting, setIsConnecting] = useState(false);
   const postgresSql = generatePostgresSql(document);
+  const generatedCode: Record<ExportTarget, string> = {
+    postgres: postgresSql,
+    prisma: generatePrismaSchema(document),
+    drizzle: generateDrizzleSchema(document),
+  };
+  const exportMetadata: Record<
+    ExportTarget,
+    { label: string; extension: string }
+  > = {
+    postgres: { label: "PostgreSQL", extension: "sql" },
+    prisma: { label: "Prisma", extension: "prisma" },
+    drizzle: { label: "Drizzle", extension: "ts" },
+  };
+  const currentCode = generatedCode[exportTarget];
+  const currentExport = exportMetadata[exportTarget];
 
-  const copySql = async () => {
-    await navigator.clipboard.writeText(postgresSql);
+  const copyCode = async () => {
+    await navigator.clipboard.writeText(currentCode);
     setCopied(true);
     window.setTimeout(() => setCopied(false), 1800);
   };
 
-  const downloadSql = () => {
+  const downloadCode = () => {
     const url = URL.createObjectURL(
-      new Blob([postgresSql], { type: "application/sql" }),
+      new Blob([currentCode], { type: "text/plain" }),
     );
     const anchor = window.document.createElement("a");
     anchor.href = url;
-    anchor.download = `${document.name.toLowerCase().replaceAll(/[^a-z0-9]+/g, "-") || "schema"}.sql`;
+    anchor.download = `${document.name.toLowerCase().replaceAll(/[^a-z0-9]+/g, "-") || "schema"}.${currentExport.extension}`;
     anchor.click();
     URL.revokeObjectURL(url);
   };
@@ -196,7 +224,7 @@ function App() {
     id: table.id,
     type: "table",
     position: table.position,
-    data: { table, selected: table.id === selectedTableId },
+    data: { table, selected: table.id === selectedTableId, isConnecting },
   }));
 
   const edges: Edge[] = document.relations.map((relation) => ({
@@ -275,7 +303,7 @@ function App() {
           <button
             className="button button--quiet"
             type="button"
-            onClick={downloadSql}
+            onClick={() => setIsCodeOpen(true)}
           >
             <Download size={16} /> Export
           </button>
@@ -317,9 +345,15 @@ function App() {
         </aside>
 
         <section className="canvas" aria-label="Schema diagram">
-          <div className="canvas-title">
-            <span>Diagram</span>
-            <span>Drag a field dot to connect</span>
+          <div
+            className={`canvas-title${isConnecting ? " canvas-title--connecting" : ""}`}
+          >
+            <span>{isConnecting ? "Choose target field" : "Diagram"}</span>
+            <span>
+              {isConnecting
+                ? "Only compatible fields are accepted"
+                : "Drag from the right dot to connect"}
+            </span>
           </div>
           <ReactFlow
             nodes={nodes}
@@ -331,6 +365,8 @@ function App() {
             onNodeDragStop={(_, node) =>
               setTablePosition(node.id, node.position)
             }
+            onConnectStart={() => setIsConnecting(true)}
+            onConnectEnd={() => setIsConnecting(false)}
             onConnect={(connection) => {
               if (
                 !connection.source ||
@@ -345,6 +381,7 @@ function App() {
                 connection.target,
                 connection.targetHandle,
               );
+              setIsConnecting(false);
             }}
             isValidConnection={isValidConnection}
             connectionLineStyle={{ stroke: "#4b5563", strokeWidth: 1.5 }}
@@ -386,13 +423,13 @@ function App() {
             className="code-panel"
             role="dialog"
             aria-modal="true"
-            aria-label="Generated PostgreSQL code"
+            aria-label="Generated schema code"
             onMouseDown={(event) => event.stopPropagation()}
           >
             <header className="code-panel__header">
               <div>
                 <span className="code-panel__eyebrow">Generated code</span>
-                <h2>PostgreSQL</h2>
+                <h2>{currentExport.label}</h2>
               </div>
               <button
                 className="icon-button"
@@ -403,8 +440,29 @@ function App() {
                 <X size={18} />
               </button>
             </header>
+            <div
+              className="export-tabs"
+              role="tablist"
+              aria-label="Export formats"
+            >
+              {(Object.keys(exportMetadata) as ExportTarget[]).map((target) => (
+                <button
+                  className={`export-tab${target === exportTarget ? " is-active" : ""}`}
+                  key={target}
+                  role="tab"
+                  type="button"
+                  aria-selected={target === exportTarget}
+                  onClick={() => {
+                    setExportTarget(target);
+                    setCopied(false);
+                  }}
+                >
+                  {exportMetadata[target].label}
+                </button>
+              ))}
+            </div>
             <pre className="code-block">
-              <code>{postgresSql}</code>
+              <code>{currentCode}</code>
             </pre>
             <footer className="code-panel__footer">
               <span>Generated from the current schema</span>
@@ -412,14 +470,14 @@ function App() {
                 <button
                   className="button button--quiet"
                   type="button"
-                  onClick={downloadSql}
+                  onClick={downloadCode}
                 >
-                  <Download size={16} /> Download .sql
+                  <Download size={16} /> Download .{currentExport.extension}
                 </button>
                 <button
                   className="button button--primary"
                   type="button"
-                  onClick={copySql}
+                  onClick={copyCode}
                 >
                   {copied ? <Check size={16} /> : <Code2 size={16} />}
                   {copied ? "Copied" : "Copy code"}
